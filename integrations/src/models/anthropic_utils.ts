@@ -20,6 +20,8 @@ import {
   type Part,
 } from '@google/genai';
 
+import {cloneSchemaRecord} from '../utils/schema_clone.js';
+
 /**
  * Conversational role accepted in Anthropic message parameters.
  */
@@ -203,7 +205,7 @@ function isErrorFunctionResponse(
     return false;
   }
   return Boolean(
-    response['is_error'] ?? response['isError'] ?? response['error'],
+    response['is_error'] || response['isError'] || response['error'],
   );
 }
 
@@ -326,21 +328,27 @@ export function toGoogleGenaiFinishReason(
   return FinishReason.FINISH_REASON_UNSPECIFIED;
 }
 
-const VALID_TOOL_USE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const VALID_TOOL_USE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
 /**
  * Ensures `tool_use` and `tool_result` IDs match Anthropic's pattern
- * (`^[a-zA-Z0-9_-]+$`), consistently mapping invalid or missing IDs within a
- * request.
+ * (`^[a-zA-Z0-9_-]{1,128}$`), consistently mapping invalid or missing IDs
+ * within a request.
  */
 export class ToolUseIdSanitizer {
   private nextFallback = 0;
+  private readonly usedIds = new Set<string>();
   private readonly mapping = new Map<string, string>();
   private readonly unpairedCallsByName = new Map<string, string[]>();
   private readonly unpairedCallsList: string[] = [];
 
   private getNextFallback(): string {
-    return `toolu_fallback_${this.nextFallback++}`;
+    let candidate = `toolu_fallback_${this.nextFallback++}`;
+    while (this.usedIds.has(candidate)) {
+      candidate = `toolu_fallback_${this.nextFallback++}`;
+    }
+    this.usedIds.add(candidate);
+    return candidate;
   }
 
   sanitize(
@@ -349,6 +357,7 @@ export class ToolUseIdSanitizer {
     isCall: boolean,
   ): string {
     if (toolId && VALID_TOOL_USE_ID_PATTERN.test(toolId)) {
+      this.usedIds.add(toolId);
       return toolId;
     }
 
@@ -405,6 +414,14 @@ export class ToolUseIdSanitizer {
   }
 }
 
+function formatExecutableCodeLanguage(language?: string): string {
+  const normalized = language?.trim().toLowerCase();
+  if (!normalized || normalized === 'language_unspecified') {
+    return 'python';
+  }
+  return normalized;
+}
+
 /**
  * Converts an ADK `Part` into an Anthropic content block parameter.
  *
@@ -421,7 +438,11 @@ export function partToMessageBlock(
   part: Part,
   sanitizer: ToolUseIdSanitizer = new ToolUseIdSanitizer(),
 ): ClaudeMessageBlockParam {
-  if (part.thought && part.text) {
+  if (
+    part.thought &&
+    typeof part.text === 'string' &&
+    (Boolean(part.text) || Boolean(part.thoughtSignature))
+  ) {
     return {
       type: 'thinking',
       thinking: part.text,
@@ -484,9 +505,10 @@ export function partToMessageBlock(
     };
   }
   if (part.executableCode) {
+    const language = formatExecutableCodeLanguage(part.executableCode.language);
     return {
       type: 'text',
-      text: 'Code:```python\n' + (part.executableCode.code ?? '') + '\n```',
+      text: `Code:\`\`\`${language}\n${part.executableCode.code ?? ''}\n\`\`\``,
     };
   }
   if (part.codeExecutionResult) {
@@ -654,6 +676,100 @@ export function messageToGenerateContentResponse(
   };
 }
 
+const SCHEMA_MAP_KEYWORDS = [
+  '$defs',
+  'definitions',
+  'dependencies',
+  'dependentSchemas',
+  'patternProperties',
+  'properties',
+] as const;
+
+const SCHEMA_SINGLE_KEYWORDS = [
+  'additionalItems',
+  'additionalProperties',
+  'contains',
+  'else',
+  'if',
+  'items',
+  'not',
+  'propertyNames',
+  'then',
+  'unevaluatedItems',
+  'unevaluatedProperties',
+] as const;
+
+const SCHEMA_LIST_KEYWORDS = [
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'prefixItems',
+] as const;
+
+function lowercaseSchemaTypes(
+  value: unknown,
+  visited: WeakSet<object> = new WeakSet<object>(),
+): void {
+  if (Array.isArray(value)) {
+    if (visited.has(value)) {
+      return;
+    }
+    visited.add(value);
+    for (const item of value) {
+      lowercaseSchemaTypes(item, visited);
+    }
+    return;
+  }
+
+  if (!isPlainRecord(value) || visited.has(value)) {
+    return;
+  }
+  visited.add(value);
+
+  if (Object.hasOwn(value, 'type')) {
+    const schemaType = value['type'];
+    if (typeof schemaType === 'string') {
+      value['type'] = schemaType.toLowerCase();
+    } else if (Array.isArray(schemaType)) {
+      value['type'] = schemaType.map((item) =>
+        typeof item === 'string' ? item.toLowerCase() : item,
+      );
+    }
+  }
+
+  for (const mapKey of SCHEMA_MAP_KEYWORDS) {
+    if (!Object.hasOwn(value, mapKey)) {
+      continue;
+    }
+    const childMap = value[mapKey];
+    if (isPlainRecord(childMap)) {
+      for (const childValue of Object.values(childMap)) {
+        lowercaseSchemaTypes(childValue, visited);
+      }
+    }
+  }
+
+  for (const singleKey of SCHEMA_SINGLE_KEYWORDS) {
+    if (!Object.hasOwn(value, singleKey)) {
+      continue;
+    }
+    const childValue = value[singleKey];
+    if (isPlainRecord(childValue) || Array.isArray(childValue)) {
+      lowercaseSchemaTypes(childValue, visited);
+    }
+  }
+
+  for (const listKey of SCHEMA_LIST_KEYWORDS) {
+    if (!Object.hasOwn(value, listKey)) {
+      continue;
+    }
+    const childList = value[listKey];
+    if (Array.isArray(childList)) {
+      lowercaseSchemaTypes(childList, visited);
+    }
+  }
+}
+
 /**
  * Converts a `FunctionDeclaration` into an Anthropic `Tool` definition.
  */
@@ -666,13 +782,27 @@ export function functionDeclarationToToolParam(
 
   let inputSchema: Anthropic.Tool.InputSchema;
   if (isPlainRecord(functionDeclaration.parametersJsonSchema)) {
-    const rawSchema = structuredClone(functionDeclaration.parametersJsonSchema);
+    const rawSchema = cloneSchemaRecord(
+      functionDeclaration.parametersJsonSchema,
+    );
+    lowercaseSchemaTypes(rawSchema);
     inputSchema = {
+      properties: {},
       ...rawSchema,
       type: 'object',
     };
   } else if (functionDeclaration.parameters) {
-    const converted = genaiSchemaToJsonSchema(functionDeclaration.parameters);
+    const converted = cloneSchemaRecord(
+      genaiSchemaToJsonSchema(functionDeclaration.parameters),
+    );
+    lowercaseSchemaTypes(converted);
+    if (
+      Object.hasOwn(converted, 'required') &&
+      Array.isArray(converted['required']) &&
+      converted['required'].length === 0
+    ) {
+      delete converted['required'];
+    }
     inputSchema = {
       properties: {},
       ...converted,
@@ -697,6 +827,13 @@ const MISSING_ANTHROPIC_CREDENTIAL_ERROR_MESSAGE =
   'Set ANTHROPIC_API_KEY (for example, `export ANTHROPIC_API_KEY=<your-key>`), ' +
   'or use Claude to call Claude models on Vertex AI.';
 
+interface AnthropicClientWithAuthState {
+  _authState?: {
+    resolution?: Promise<unknown> | null;
+    error?: unknown;
+  };
+}
+
 /**
  * Dynamically imports `@anthropic-ai/sdk` and constructs an `Anthropic` client
  * configured from `ANTHROPIC_API_KEY` or other credentials resolved by the SDK.
@@ -717,11 +854,20 @@ export async function createDirectAnthropicClient(): Promise<Anthropic> {
     );
   }
 
-  let client: Anthropic;
-  try {
-    client = new AnthropicClass();
-  } catch (cause: unknown) {
-    throw new Error(MISSING_ANTHROPIC_CREDENTIAL_ERROR_MESSAGE, {cause});
+  const client = new AnthropicClass();
+
+  // Anthropic.authHeaders() is `protected`, and `@anthropic-ai/sdk` v1.x stores
+  // async `defaultChain` credential resolution on `_authState.resolution` /
+  // `_authState.error` (never rejecting `resolution`). If a future SDK renames
+  // `_authState`, optional chaining safely falls through to the
+  // `apiKey`/`authToken`/`credentials` check below.
+  const authState = (client as unknown as AnthropicClientWithAuthState)
+    ._authState;
+  if (authState?.resolution) {
+    await authState.resolution;
+  }
+  if (authState?.error) {
+    throw authState.error;
   }
 
   if (!client.apiKey && !client.authToken && !client.credentials) {

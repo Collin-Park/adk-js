@@ -19,6 +19,11 @@ import {
   isBigQueryToolConfig,
 } from './config.js';
 import {
+  ASK_DATA_INSIGHTS_DESCRIPTION,
+  askDataInsights,
+  askDataInsightsParameters,
+} from './data_insights_tool.js';
+import {
   getDatasetInfo,
   getDatasetInfoParameters,
   getTableInfo,
@@ -30,6 +35,9 @@ import {
 } from './metadata_tool.js';
 import {
   executeSqlParameters,
+  forecast,
+  FORECAST_DESCRIPTION,
+  forecastParameters,
   getExecuteSql,
   getExecuteSqlDescription,
 } from './query_tool.js';
@@ -51,9 +59,16 @@ export interface BigQueryToolsetOptions {
   credentialsConfig?: BigQueryCredentialsConfig;
 
   /**
-   * Optional BigQuery tool configuration (such as write mode) shared across all tools in the toolset.
+   * Optional BigQuery tool configuration (such as write mode, query row
+   * limits, application name, compute project ID, and location) shared across
+   * all tools in the toolset.
    */
   toolConfig?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
+   * Optional prefix prepended to each tool name by `getToolsWithPrefix()`.
+   */
+  toolNamePrefix?: string;
 }
 
 const BIGQUERY_TOOLSET_SIGNATURE_SYMBOL = Symbol.for(
@@ -68,13 +83,13 @@ export function isBigQueryToolset(obj: unknown): obj is BigQueryToolset {
     typeof obj === 'object' &&
     obj !== null &&
     BIGQUERY_TOOLSET_SIGNATURE_SYMBOL in obj &&
-    (obj as Record<symbol, unknown>)[BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] === true
+    obj[BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] === true
   );
 }
 
 function createBigQueryTools(
   credentialsConfig?: BigQueryCredentialsConfig,
-  toolConfig?: BigQueryToolConfig,
+  toolSettings?: BigQueryToolConfig,
 ): BaseTool[] {
   return [
     new BigQueryTool({
@@ -87,7 +102,7 @@ function createBigQueryTools(
       parameters: getDatasetInfoParameters,
       execute: getDatasetInfo,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'get_table_info',
@@ -100,7 +115,7 @@ function createBigQueryTools(
       parameters: getTableInfoParameters,
       execute: getTableInfo,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'list_dataset_ids',
@@ -111,7 +126,7 @@ function createBigQueryTools(
       parameters: listDatasetIdsParameters,
       execute: listDatasetIds,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'list_table_ids',
@@ -122,23 +137,40 @@ function createBigQueryTools(
       parameters: listTableIdsParameters,
       execute: listTableIds,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'execute_sql',
-      description: getExecuteSqlDescription(toolConfig),
+      description: getExecuteSqlDescription(toolSettings),
       parameters: executeSqlParameters,
-      execute: getExecuteSql(toolConfig),
+      execute: getExecuteSql(toolSettings),
       credentialsConfig,
-      toolConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
+      name: 'forecast',
+      description: FORECAST_DESCRIPTION,
+      parameters: forecastParameters,
+      execute: forecast,
+      credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
+      name: 'ask_data_insights',
+      description: ASK_DATA_INSIGHTS_DESCRIPTION,
+      parameters: askDataInsightsParameters,
+      execute: askDataInsights,
+      credentialsConfig,
+      toolSettings,
     }),
   ];
 }
 
 /**
- * Toolset providing first-party BigQuery metadata and SQL execution tools:
- * `get_dataset_info`, `get_table_info`, `list_dataset_ids`, `list_table_ids`,
- * and `execute_sql`.
+ * Toolset providing first-party BigQuery metadata, SQL execution, time-series
+ * forecasting, and data insights tools: `get_dataset_info`, `get_table_info`,
+ * `list_dataset_ids`, `list_table_ids`, `execute_sql`, `forecast`, and
+ * `ask_data_insights`.
  *
  * In default read-only mode, `execute_sql` verifies that queries are SELECT
  * statements before running. Configure `toolConfig` with
@@ -153,7 +185,10 @@ export class BigQueryToolset extends BaseToolset {
   readonly toolConfig: BigQueryToolConfig;
 
   constructor(options: BigQueryToolsetOptions = {}) {
-    super(options.toolFilter);
+    super({
+      toolFilter: options.toolFilter,
+      toolNamePrefix: options.toolNamePrefix,
+    });
     this.credentialsConfig = options.credentialsConfig;
     this.toolConfig = options.toolConfig
       ? isBigQueryToolConfig(options.toolConfig)
@@ -163,7 +198,8 @@ export class BigQueryToolset extends BaseToolset {
   }
 
   /**
-   * Returns the {@link BigQueryTool} instances selected by `toolFilter`.
+   * Returns the {@link BigQueryTool} instances (extending `GoogleTool`)
+   * selected by `toolFilter`.
    */
   override async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
     return createBigQueryTools(this.credentialsConfig, this.toolConfig).filter(

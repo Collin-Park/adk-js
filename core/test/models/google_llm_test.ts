@@ -30,6 +30,7 @@ import {
   Part,
 } from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {GeminiStreamingResponseAggregator} from '../../src/utils/streaming_utils.js';
 
 vi.mock('@google/genai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@google/genai')>();
@@ -133,6 +134,23 @@ describe('GoogleLlm', () => {
     expect(options).toBeDefined();
     expect(options.headers!['x-custom-header']).toEqual('custom-value');
     expect(options.headers!['x-goog-api-client']).toContain('google-adk/');
+  });
+
+  it('should store retryOptions and forward them on apiClient httpOptions', () => {
+    const retryOptions = {initialDelay: 1, attempts: 2};
+    const llm = new Gemini({apiKey: 'test-key', retryOptions});
+    const spy = vi.mocked(GoogleGenAI);
+    spy.mockClear();
+
+    expect(llm.retryOptions).toEqual(retryOptions);
+    expect(llm.apiClient).toBeDefined();
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        httpOptions: expect.objectContaining({
+          retryOptions,
+        }),
+      }),
+    );
   });
 
   it('should initialize liveApiClient with only tracking headers and apiVersion', () => {
@@ -771,6 +789,12 @@ describe('GoogleLlm', () => {
         responses.push(response);
       }
 
+      const expectedTrackingHeaders = Object.fromEntries(
+        Object.entries(trackingHeaders).map(([key, value]) => [
+          key,
+          `${value} custom`,
+        ]),
+      );
       expect(responses).toHaveLength(1);
       expect(generateContentMock).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -778,7 +802,7 @@ describe('GoogleLlm', () => {
             httpOptions: {
               headers: {
                 'custom-header': 'custom-value',
-                ...trackingHeaders,
+                ...expectedTrackingHeaders,
               },
             },
           }),
@@ -823,34 +847,555 @@ describe('GoogleLlm', () => {
       );
     });
 
-    it('should leave config.httpOptions undefined when no custom headers are provided', async () => {
-      const llm = new TestGemini({apiKey: 'test-key'});
+    it.each([true, false])(
+      'should patch tracking headers when config.httpOptions is undefined (stream=%s)',
+      async (stream) => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        const trackingHeaders = llm.getTrackingHeaders();
+        const responseChunk = {
+          candidates: [{content: {parts: [{text: 'response'}]}}],
+        };
+        const generateContentMock = vi.fn().mockResolvedValue(responseChunk);
+        const generateContentStreamMock = vi
+          .fn()
+          .mockResolvedValue([responseChunk]);
+        llm.apiClient.models.generateContent = generateContentMock;
+        llm.apiClient.models.generateContentStream = generateContentStreamMock;
+
+        const llmRequest: LlmRequest = {
+          contents: [{role: 'user', parts: [{text: 'hello'}]}],
+          config: {},
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+
+        const responses: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          llmRequest,
+          stream,
+        )) {
+          responses.push(response);
+        }
+
+        expect(responses).toHaveLength(stream ? 2 : 1);
+        const targetMock = stream
+          ? generateContentStreamMock
+          : generateContentMock;
+        expect(targetMock).toHaveBeenCalledTimes(1);
+        expect(targetMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({
+              httpOptions: {
+                headers: trackingHeaders,
+              },
+            }),
+          }),
+        );
+      },
+    );
+
+    it('should preserve constructor tracking headers alongside ADK labels and combine per-request headers without duplicating non-tracking headers', async () => {
+      const spy = vi.mocked(GoogleGenAI);
+      spy.mockClear();
+      const llm = new TestGemini({
+        apiKey: 'test-key',
+        headers: {
+          'x-custom-header': 'client-value',
+          'User-Agent': 'ctor-agent/1.0',
+          'X-Goog-Api-Client': 'ctor-client/1.0',
+        },
+      });
+      const baseTracking = llm.getTrackingHeaders();
       const generateContentMock = vi.fn().mockResolvedValue({
         candidates: [{content: {parts: [{text: 'response'}]}}],
       });
       llm.apiClient.models.generateContent = generateContentMock;
 
-      const llmRequest: LlmRequest = {
+      expect(spy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          httpOptions: {
+            headers: {
+              'x-custom-header': 'client-value',
+              'x-goog-api-client': `${baseTracking['x-goog-api-client']} ctor-client/1.0`,
+              'user-agent': `${baseTracking['user-agent']} ctor-agent/1.0`,
+            },
+          },
+        }),
+      );
+
+      const defaultRequest: LlmRequest = {
         contents: [{role: 'user', parts: [{text: 'hello'}]}],
         config: {},
         liveConnectConfig: {},
         toolsDict: {},
       };
-
-      const responses: LlmResponse[] = [];
-      for await (const response of llm.generateContentAsync(
-        llmRequest,
-        false,
-      )) {
-        responses.push(response);
+      for await (const _ of llm.generateContentAsync(defaultRequest, false)) {
+        // consume response
       }
 
-      expect(responses).toHaveLength(1);
-      expect(llmRequest.config?.httpOptions).toBeUndefined();
-      expect(generateContentMock).toHaveBeenCalledTimes(1);
-      expect(
-        generateContentMock.mock.calls[0]?.[0]?.config?.httpOptions,
-      ).toBeUndefined();
+      expect(generateContentMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-goog-api-client': `${baseTracking['x-goog-api-client']} ctor-client/1.0`,
+                'user-agent': `${baseTracking['user-agent']} ctor-agent/1.0`,
+              },
+            },
+          }),
+        }),
+      );
+
+      const overrideRequest: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {
+          httpOptions: {
+            headers: {
+              'x-custom-header': 'request-value',
+              'user-agent': 'req-agent/2.0',
+              'x-goog-api-client': 'req-client/2.0',
+            },
+          },
+        },
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+      for await (const _ of llm.generateContentAsync(overrideRequest, false)) {
+        // consume response
+      }
+
+      expect(generateContentMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-custom-header': 'request-value',
+                'x-goog-api-client': `${baseTracking['x-goog-api-client']} ctor-client/1.0 req-client/2.0`,
+                'user-agent': `${baseTracking['user-agent']} ctor-agent/1.0 req-agent/2.0`,
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    it('should honor overridden trackingHeaders on a Gemini subclass in generateContentAsync', async () => {
+      class SubclassGemini extends Gemini {
+        protected override get trackingHeaders(): Record<string, string> {
+          return {
+            'x-goog-api-client': 'subclass-client/1.0',
+            'user-agent': 'subclass-agent/1.0',
+          };
+        }
+      }
+
+      const spy = vi.mocked(GoogleGenAI);
+      spy.mockClear();
+      const llm = new SubclassGemini({
+        apiKey: 'test-key',
+        headers: {'User-Agent': 'ctor-agent/1.0'},
+      });
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {parts: [{text: 'response'}]}}],
+      });
+      llm.apiClient.models.generateContent = generateContentMock;
+
+      expect(spy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          httpOptions: {
+            headers: {
+              'x-goog-api-client': 'subclass-client/1.0',
+              'user-agent': 'subclass-agent/1.0 ctor-agent/1.0',
+            },
+          },
+        }),
+      );
+
+      const llmRequest: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {
+          httpOptions: {
+            headers: {'user-agent': 'req-agent/2.0'},
+          },
+        },
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+      for await (const _ of llm.generateContentAsync(llmRequest, false)) {
+        // consume response
+      }
+
+      expect(generateContentMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-goog-api-client': 'subclass-client/1.0',
+                'user-agent': 'subclass-agent/1.0 ctor-agent/1.0 req-agent/2.0',
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    describe('stream cleanup on early exit and errors', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      function makeTextRequest(): LlmRequest {
+        return {
+          contents: [{role: 'user', parts: [{text: 'hello'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+      }
+
+      function createMockInteractionsGemini(
+        createFn: () => Promise<unknown>,
+      ): Gemini {
+        const llm = new Gemini({apiKey: 'test-key', useInteractionsApi: true});
+        const mockClient = {
+          interactions: {create: createFn},
+          vertexai: false,
+        };
+        // Partial fake of the @google/genai GoogleGenAI client for interactions tests.
+        Object.defineProperty(llm, 'apiClient', {
+          get: () => mockClient as unknown as GoogleGenAI,
+        });
+        return llm;
+      }
+
+      it('awaits return(undefined) on an AsyncGenerator stream when consumer breaks early', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const streamGenerator: AsyncGenerator<
+          GenerateContentResponse,
+          void,
+          void
+        > = {
+          next: vi
+            .fn()
+            .mockResolvedValueOnce({
+              value: {
+                candidates: [{content: {role: 'model', parts: [{text: 'a'}]}}],
+              },
+              done: false,
+            })
+            .mockResolvedValueOnce({
+              value: {
+                candidates: [{content: {role: 'model', parts: [{text: 'b'}]}}],
+              },
+              done: false,
+            }),
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        llm.apiClient.models.generateContentStream = vi
+          .fn()
+          .mockResolvedValue(streamGenerator);
+
+        for await (const _response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          break;
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('awaits return(undefined) on an AsyncGenerator stream when next() rejects', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const streamGenerator: AsyncGenerator<
+          GenerateContentResponse,
+          void,
+          void
+        > = {
+          next: async () => {
+            throw new Error('stream next failed');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        llm.apiClient.models.generateContentStream = vi
+          .fn()
+          .mockResolvedValue(streamGenerator);
+
+        await expect(
+          (async () => {
+            for await (const _response of llm.generateContentAsync(
+              makeTextRequest(),
+              true,
+            )) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow('stream next failed');
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('forwards early break to aggregator.processResponse via yield* and closes the outer stream', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        let streamCleanedUp = false;
+        let aggregatorCleanedUp = false;
+        const streamReturnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          streamCleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const aggregatorReturnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          aggregatorCleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        vi.spyOn(
+          GeminiStreamingResponseAggregator.prototype,
+          'processResponse',
+        ).mockImplementation(() => ({
+          next: vi
+            .fn()
+            .mockResolvedValueOnce({
+              value: {
+                content: {role: 'model', parts: [{text: 'chunk-1'}]},
+                partial: true,
+              },
+              done: false,
+            })
+            .mockResolvedValueOnce({
+              value: {
+                content: {role: 'model', parts: [{text: 'chunk-2'}]},
+                partial: false,
+              },
+              done: false,
+            }),
+          return: aggregatorReturnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        }));
+
+        const streamGenerator: AsyncGenerator<
+          GenerateContentResponse,
+          void,
+          void
+        > = {
+          next: vi
+            .fn()
+            .mockResolvedValueOnce({
+              value: {
+                candidates: [{content: {role: 'model', parts: [{text: 'hi'}]}}],
+              },
+              done: false,
+            })
+            .mockResolvedValueOnce({value: undefined, done: true}),
+          return: streamReturnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        llm.apiClient.models.generateContentStream = vi
+          .fn()
+          .mockResolvedValue(streamGenerator);
+
+        const received: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          received.push(response);
+          break;
+        }
+
+        expect(received).toHaveLength(1);
+        expect(aggregatorReturnSpy).toHaveBeenCalledTimes(1);
+        expect(aggregatorCleanedUp).toBe(true);
+        expect(streamReturnSpy).toHaveBeenCalledTimes(1);
+        expect(streamReturnSpy).toHaveBeenCalledWith(undefined);
+        expect(streamCleanedUp).toBe(true);
+      });
+
+      it('handles plain array stream mocks without throwing TypeError', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        llm.apiClient.models.generateContentStream = vi.fn().mockResolvedValue([
+          {
+            candidates: [
+              {
+                content: {role: 'model', parts: [{text: 'hello'}]},
+                finishReason: FinishReason.STOP,
+              },
+            ],
+          },
+        ]);
+
+        const responses: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          responses.push(response);
+        }
+
+        expect(responses).toHaveLength(2);
+        expect(responses[0]?.content?.parts).toEqual([{text: 'hello'}]);
+        expect(responses[1]?.content?.parts).toEqual([{text: 'hello'}]);
+      });
+
+      it('awaits return(undefined) on interactions streaming when consumer breaks early', async () => {
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const interactionsIterable = {
+          [Symbol.asyncIterator]() {
+            return {
+              next: vi
+                .fn()
+                .mockResolvedValueOnce({
+                  value: {
+                    event_type: 'step.delta',
+                    delta: {type: 'text', text: 'first'},
+                  },
+                  done: false,
+                })
+                .mockResolvedValueOnce({
+                  value: {
+                    event_type: 'step.delta',
+                    delta: {type: 'text', text: 'second'},
+                  },
+                  done: false,
+                }),
+              return: returnSpy,
+            };
+          },
+        };
+        const llm = createMockInteractionsGemini(
+          async () => interactionsIterable,
+        );
+
+        const yielded: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          yielded.push(response);
+          break;
+        }
+
+        expect(yielded).toHaveLength(1);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('awaits return(undefined) on an interactions AsyncGenerator stream when next() rejects', async () => {
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const generatorStream = {
+          next: async () => {
+            throw new Error('interactions generator failed');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        const llm = createMockInteractionsGemini(async () => generatorStream);
+
+        await expect(
+          (async () => {
+            for await (const _response of llm.generateContentAsync(
+              makeTextRequest(),
+              true,
+            )) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow('interactions generator failed');
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('awaits return(undefined) on an interactions AsyncIterable stream when next() rejects', async () => {
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const asyncIterableStream = {
+          [Symbol.asyncIterator]() {
+            return {
+              next: async () => {
+                throw new Error('interactions iterable failed');
+              },
+              return: returnSpy,
+            };
+          },
+        };
+        const llm = createMockInteractionsGemini(
+          async () => asyncIterableStream,
+        );
+
+        await expect(
+          (async () => {
+            for await (const _response of llm.generateContentAsync(
+              makeTextRequest(),
+              true,
+            )) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow('interactions iterable failed');
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
     });
   });
 
@@ -1644,10 +2189,10 @@ describe('GoogleLlm', () => {
     it('defines regex patterns matching supported Gemini model names and Vertex endpoints', () => {
       expect(Gemini.supportedModels).toEqual(
         expect.arrayContaining([
-          /gemini-.*/,
-          /^model-optimizer-.*/,
-          /projects\/.+\/locations\/.+\/endpoints\/.+/,
-          /projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+/,
+          /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+          /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/endpoints\/[a-zA-Z0-9_-]+$/,
+          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/publishers\/google\/models\/gemini[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
         ]),
       );
 
@@ -1668,6 +2213,61 @@ describe('GoogleLlm', () => {
         ),
       ).toBe(true);
       expect(isSupported('unsupported-model')).toBe(false);
+    });
+
+    it('accepts valid Gemini, model-optimizer, and Vertex model names and rejects traversal or delimiter injection across all supportedModels patterns', () => {
+      const matchesSupportedModel = (model: string) =>
+        Gemini.supportedModels.some((pattern) =>
+          typeof pattern === 'string' ? pattern === model : pattern.test(model),
+        );
+
+      const validModels = [
+        'gemini-1.5-flash',
+        'gemini-2.5-flash',
+        'model-optimizer-exp-04-09',
+        'projects/my-project_1/locations/us-central1/endpoints/123456',
+        'projects/my-project_1/locations/us-central1/publishers/google/models/gemini-1.5-pro',
+        'projects/my-project_1/locations/global/publishers/google/models/gemini-2.5-flash',
+      ];
+      for (const model of validModels) {
+        expect(matchesSupportedModel(model)).toBe(true);
+        expect(LLMRegistry.resolve(model)).toBe(Gemini);
+      }
+
+      const invalidModels = [
+        'prefix/gemini-2.5-flash',
+        'gemini-2.5-flash/../../endpoints/123?q=1#frag:predict',
+        'gemini-1..5',
+        'gemini-2.5-flash.',
+        'gemini-2.5-flash?q=1',
+        'gemini-2.5-flash#frag',
+        'gemini-2.5-flash:generateContent',
+        'model-optimizer-exp/../../evil?q=1',
+        'model-optimizer-1..2',
+        'model-optimizer-exp.',
+        'model-optimizer-exp#frag',
+        'model-optimizer-exp:predict',
+        'prefix/projects/p/locations/l/endpoints/e',
+        'projects/p/locations/l/endpoints/e/extra',
+        'projects/../locations/l/endpoints/e',
+        'projects/p/locations/../endpoints/e',
+        'projects/p/locations/l/endpoints/e?foo=1',
+        'projects/p/locations/l/endpoints/e#frag',
+        'projects/p/locations/l/endpoints/e:predict',
+        'prefix/projects/p/locations/l/publishers/google/models/gemini-2.5-flash',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash/extra',
+        'projects/p/locations/../publishers/google/models/gemini-2.5-flash',
+        'projects/p/locations/../publishers/google/models/gemini-2.5-flash?q=1',
+        'projects/p/locations/l/publishers/google/models/gemini-1..5',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash.',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash?q=1',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash#frag',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash:generateContent',
+      ];
+      for (const model of invalidModels) {
+        expect(matchesSupportedModel(model)).toBe(false);
+        expect(() => LLMRegistry.resolve(model)).toThrow();
+      }
     });
   });
 });
@@ -1759,7 +2359,11 @@ describe('Gemini computer use requests', () => {
 
     await send(llmRequest);
 
-    expect(llmRequest.config).toEqual({});
+    expect(llmRequest.config).toEqual({
+      httpOptions: {
+        headers: new TestGemini({apiKey: 'test-key'}).getTrackingHeaders(),
+      },
+    });
     expect(llmRequest.toolsDict).toEqual({wait: waitTool});
   });
 

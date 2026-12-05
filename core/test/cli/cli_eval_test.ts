@@ -9,7 +9,10 @@ import {
   BaseTool,
   Context,
   convertEvalSetToSchema,
+  type CreateEvalSetRequest,
   createEvent,
+  DatabaseSessionService,
+  type DatabaseSessionServiceOptions,
   DEFAULT_CRITERIA,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
@@ -20,27 +23,40 @@ import {
   EvalStatus,
   Event,
   getEvaluationCriteriaOrDefault,
+  getRegisteredEvalMetrics,
   getRootAgent,
+  getSessionServiceFromUri,
   InMemorySessionService,
   InputValidationError,
   INTERNAL_METADATA_PREFIX,
   InvocationContext,
+  type ListEvalResultsResponse,
+  type ListEvalSetsResponse,
+  type ListMetricsInfoResponse,
   LlmAgent,
   loadEvalSetFromFile,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
+  type MetricInfo,
+  type MetricInterval,
+  type MetricValueInfo,
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
   NotFoundError,
   parseAndGetEvalsToRun,
+  RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
+  type RunEvalRequest,
+  type RunEvalResponse,
   runEvals,
+  Runner,
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
 } from '@google/adk';
+import {MikroORM} from '@mikro-orm/core';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {afterEach, beforeEach, describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {
   createEvalSetResult,
@@ -131,6 +147,62 @@ describe('cli/cli_eval', () => {
     expect(EvalStatus.NOT_EVALUATED).toBe(3);
   });
 
+  describe('getRegisteredEvalMetrics', () => {
+    it('returns descriptors for the three registered evaluation metrics', () => {
+      const metrics: MetricInfo[] = getRegisteredEvalMetrics();
+      const closedUnitInterval: MetricInterval = {
+        minValue: 0,
+        openAtMin: false,
+        maxValue: 1,
+        openAtMax: false,
+      };
+      const expectedValueInfo: MetricValueInfo = {
+        interval: closedUnitInterval,
+      };
+      const responsePayload: ListMetricsInfoResponse = {metricsInfo: metrics};
+
+      expect(responsePayload.metricsInfo).toHaveLength(3);
+      expect(metrics.map((m) => m.metricName)).toEqual([
+        TOOL_TRAJECTORY_SCORE_KEY,
+        RESPONSE_MATCH_SCORE_KEY,
+        RESPONSE_EVALUATION_SCORE_KEY,
+      ]);
+
+      for (const metric of metrics) {
+        expect(metric.description).toEqual(expect.any(String));
+        expect((metric.description ?? '').length).toBeGreaterThan(0);
+        expect(metric.requiresThreshold).toBe(true);
+        expect(metric.metricValueInfo).toEqual(expectedValueInfo);
+      }
+    });
+
+    it('returns fresh copies so mutating a returned descriptor does not affect subsequent calls', () => {
+      const first = getRegisteredEvalMetrics();
+      const firstMetric = first[0];
+      expect(firstMetric).toBeDefined();
+      if (firstMetric) {
+        firstMetric.metricName = 'mutated-metric';
+        firstMetric.requiresThreshold = false;
+        if (firstMetric.metricValueInfo.interval) {
+          firstMetric.metricValueInfo.interval.minValue = -10;
+          firstMetric.metricValueInfo.interval.maxValue = 999;
+        }
+      }
+      first.pop();
+
+      const second = getRegisteredEvalMetrics();
+      expect(second).toHaveLength(3);
+      expect(second[0]?.metricName).toBe(TOOL_TRAJECTORY_SCORE_KEY);
+      expect(second[0]?.requiresThreshold).toBe(true);
+      expect(second[0]?.metricValueInfo.interval).toEqual({
+        minValue: 0,
+        openAtMin: false,
+        maxValue: 1,
+        openAtMax: false,
+      });
+    });
+  });
+
   describe('getEvaluationCriteriaOrDefault', () => {
     it('returns DEFAULT_CRITERIA when no config file is provided', () => {
       expect(getEvaluationCriteriaOrDefault()).toEqual(DEFAULT_CRITERIA);
@@ -155,12 +227,12 @@ describe('cli/cli_eval', () => {
       });
     });
 
-    it('throws when the config file does not contain a criteria dictionary', () => {
+    it('throws when the config file does not contain a criteria object', () => {
       const configPath = path.join(tempDir, 'bad_config.json');
       fs.writeFileSync(configPath, JSON.stringify({wrong: 123}));
 
       expect(() => getEvaluationCriteriaOrDefault(configPath)).toThrow(
-        /Expected a 'criteria' dictionary/,
+        /Expected a 'criteria' object/,
       );
     });
   });
@@ -192,6 +264,83 @@ describe('cli/cli_eval', () => {
         'd:/evals/set3.evalset.json': ['case_c'],
       });
     });
+
+    it('trims eval case IDs and omits empty or whitespace-only entries in comma-separated lists', () => {
+      const parsed = parseAndGetEvalsToRun([
+        'set1: caseA , , caseB ,   ,',
+        'set2: ,  ',
+      ]);
+
+      expect(parsed).toEqual({
+        set1: ['caseA', 'caseB'],
+        set2: [],
+      });
+    });
+
+    it('handles eval set IDs matching Object.prototype property names safely', () => {
+      const parsed = parseAndGetEvalsToRun([
+        'constructor:caseA',
+        'toString:caseB',
+        'constructor:caseC',
+      ]);
+
+      expect(parsed).toEqual({
+        constructor: ['caseA', 'caseC'],
+        toString: ['caseB'],
+      });
+    });
+  });
+
+  describe('getSessionServiceFromUri', () => {
+    it('forwards DatabaseSessionServiceOptions to DatabaseSessionService', async () => {
+      const initSpy = vi.spyOn(MikroORM, 'init');
+      try {
+        const dbOptions: DatabaseSessionServiceOptions = {
+          debug: false,
+          allowGlobalContext: true,
+          staleSession: 'reload',
+        };
+        const service = getSessionServiceFromUri(
+          'sqlite:///:memory:',
+          dbOptions,
+        );
+
+        expect(service).toBeInstanceOf(DatabaseSessionService);
+
+        const key = {
+          appName: 'evalApp',
+          userId: 'user-1',
+          sessionId: 'session-1',
+        };
+        const session = await service.createSession(key);
+        const concurrentSession = await service.getSession(key);
+        expect(concurrentSession).toBeDefined();
+        if (concurrentSession) {
+          await service.appendEvent({
+            session: concurrentSession,
+            event: createEvent({timestamp: Date.now() + 10}),
+          });
+        }
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({timestamp: Date.now() + 20}),
+          }),
+        ).resolves.toBeDefined();
+
+        expect(initSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            dbName: ':memory:',
+            debug: false,
+            allowGlobalContext: true,
+          }),
+        );
+        const orm = await initSpy.mock.results[0]?.value;
+        await orm?.close();
+      } finally {
+        initSpy.mockRestore();
+      }
+    });
   });
 
   describe('getRootAgent and tryGetResetFunc', () => {
@@ -211,6 +360,21 @@ describe('cli/cli_eval', () => {
 
       const resetFn = await tryGetResetFunc(tempDir);
       expect(typeof resetFn).toBe('function');
+    });
+
+    it('prefers resetData over reset_data when both are exported', async () => {
+      const agentFile = path.join(tempDir, 'precedence_agent.js');
+      fs.writeFileSync(
+        agentFile,
+        [
+          `export function resetData() { return 'camel-reset'; }`,
+          `export function reset_data() { return 'snake-reset'; }`,
+        ].join('\n'),
+      );
+
+      const resetFn = await tryGetResetFunc(agentFile);
+      expect(typeof resetFn).toBe('function');
+      expect(await resetFn?.()).toBe('camel-reset');
     });
 
     it('throws when module does not export a BaseAgent', async () => {
@@ -476,6 +640,57 @@ describe('cli/cli_eval', () => {
       expect(results[0].session_details?.appName).toBe('EvaluationGenerator');
       expect(results[0].user_id).toBe('test_user_id');
       expect(results[0].session_details?.state['foo']).toBe('bar');
+    });
+
+    it('closes the runner event generator via return when next rejects', async () => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, undefined> = {
+        next: async () => {
+          throw new Error('inference stream failure');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const runAsyncSpy = vi
+        .spyOn(Runner.prototype, 'runAsync')
+        .mockReturnValue(customGenerator);
+
+      try {
+        const evalGenerator = runEvals({
+          evalCasesByEvalSetId: {
+            failingSet: [
+              {
+                evalId: 'failingCase',
+                conversation: [
+                  {
+                    userContent: {role: 'user', parts: [{text: 'hello'}]},
+                    finalResponse: {role: 'model', parts: [{text: 'world'}]},
+                  },
+                ],
+              },
+            ],
+          },
+          rootAgent: new DeterministicEvalAgent(),
+        });
+
+        await expect(evalGenerator.next()).rejects.toThrow(
+          'inference stream failure',
+        );
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      } finally {
+        runAsyncSpy.mockRestore();
+      }
     });
   });
 
@@ -1233,6 +1448,71 @@ describe('cli/cli_eval', () => {
       ).toThrow(
         /Eval Set `test_eval_set` or Eval id `missing_case` not found\./,
       );
+    });
+  });
+
+  describe('evaluation API request and response types', () => {
+    it('verifies CreateEvalSetRequest, RunEvalRequest, and response type alignment with local eval managers', () => {
+      const setsManager = new LocalEvalSetsManager(tempDir);
+      const resultsManager = new LocalEvalSetResultsManager(tempDir);
+      const createRequest: CreateEvalSetRequest = {
+        evalSet: {evalSetId: 'evalSetOne', evalCases: []},
+      };
+      const createdSet = setsManager.createEvalSet(
+        'testApp',
+        createRequest.evalSet.evalSetId,
+      );
+      const listSetsResponse: ListEvalSetsResponse = {
+        evalSetIds: setsManager.listEvalSets('testApp'),
+      };
+
+      const requestWithCaseIds: RunEvalRequest = {
+        evalIds: ['case-1'],
+        evalCaseIds: ['case-1'],
+        evalMetrics: [{metric_name: TOOL_TRAJECTORY_SCORE_KEY, threshold: 1.0}],
+      };
+      const requestWithLegacyIds: RunEvalRequest = {
+        evalIds: ['case-1'],
+        evalMetrics: [{metric_name: RESPONSE_MATCH_SCORE_KEY, threshold: 0.8}],
+      };
+      const targetEvalId =
+        requestWithCaseIds.evalCaseIds?.[0] ?? requestWithLegacyIds.evalIds[0];
+      const savedResult = resultsManager.saveEvalSetResult({
+        appName: 'testApp',
+        evalSetId: createdSet.evalSetId,
+        evalCaseResults: [
+          {
+            evalSetId: createdSet.evalSetId,
+            evalId: targetEvalId,
+            finalEvalStatus: EvalStatus.PASSED,
+            overallEvalMetricResults: [],
+            evalMetricResultPerInvocation: [],
+            sessionId: 'sess-1',
+            userId: 'user-1',
+          },
+        ],
+      });
+      const loadedResult = resultsManager.getEvalSetResult(
+        'testApp',
+        savedResult.evalSetResultName,
+      );
+      const runResponse: RunEvalResponse = {
+        runEvalResults: loadedResult.evalCaseResults,
+      };
+      const listResultsResponse: ListEvalResultsResponse = {
+        evalResultIds: resultsManager.listEvalSetResults('testApp'),
+      };
+
+      expect(createdSet.evalSetId).toBe(createRequest.evalSet.evalSetId);
+      expect(listSetsResponse.evalSetIds).toEqual(['evalSetOne']);
+      expect(runResponse.runEvalResults).toHaveLength(1);
+      expect(runResponse.runEvalResults[0]?.evalId).toBe('case-1');
+      expect(runResponse.runEvalResults[0]?.finalEvalStatus).toBe(
+        EvalStatus.PASSED,
+      );
+      expect(listResultsResponse.evalResultIds).toEqual([
+        savedResult.evalSetResultId,
+      ]);
     });
   });
 });

@@ -90,6 +90,57 @@ export function adoptDeltaStamp(
 }
 
 /**
+ * Advances the monotonic write clock and returns the new write-order stamp.
+ */
+export function allocateStateWriteStamp(): number {
+  return ++writeClock;
+}
+
+/**
+ * Sets the write-order stamp for `key` on `state` to `stamp`.
+ */
+export function setStateWriteStamp(
+  state: object,
+  key: string,
+  stamp: number,
+): void {
+  stampsFor(stateStamps, state).set(key, stamp);
+}
+
+/**
+ * Deletes the write-order stamp for `key` from `state`, removing the state's
+ * stamp map when empty.
+ */
+export function deleteStateWriteStamp(state: object, key: string): void {
+  const stamps = stateStamps.get(state);
+  if (!stamps) {
+    return;
+  }
+  stamps.delete(key);
+  if (stamps.size === 0) {
+    stateStamps.delete(state);
+  }
+}
+
+/**
+ * Carries the write-order stamp for `key` from `from` to `to` without
+ * advancing the monotonic write clock.
+ *
+ * Used when a session service replaces a non-extensible `session.state`
+ * object so surviving keys keep their exact logical write-order stamps.
+ */
+export function carryStateWriteStamp(
+  from: object,
+  to: object,
+  key: string,
+): void {
+  const stamp = stateStamps.get(from)?.get(key);
+  if (stamp !== undefined) {
+    stampsFor(stateStamps, to).set(key, stamp);
+  }
+}
+
+/**
  * Whether committing `key` from `delta` into `state` should go ahead, recording
  * the write when it should.
  *
@@ -164,4 +215,26 @@ export function carryMergedDeltaStamp({
   if (mergedStamp !== undefined) {
     stampsFor(deltaStamps, to).set(key, mergedStamp);
   }
+}
+
+/**
+ * Returns the newest write-order stamp recorded for `key` on `state`, or
+ * `undefined` when `key` has no recorded stamp.
+ */
+export function getStateWriteStamp(
+  state: object,
+  key: string,
+): number | undefined {
+  return stateStamps.get(state)?.get(key);
+}
+
+/**
+ * Returns the write-order stamp recorded for `key` on `delta`, or `undefined`
+ * when the delta entry was not written through `State`.
+ */
+export function getDeltaWriteStamp(
+  delta: object,
+  key: string,
+): number | undefined {
+  return deltaStamps.get(delta)?.get(key);
 }

@@ -68,8 +68,77 @@ export interface CreateDockerFileContentOptions {
    * Version (or dist-tag) of `@google/adk-devtools` installed in the image.
    * Defaults to the version of the CLI generating the Dockerfile, so the
    * deployed server matches the tooling that staged and bundled the agent.
+   * Must support the server flags emitted by this CLI (such as
+   * `--allow_unauthenticated_api`, which `deploy agent_engine` injects by
+   * default when `ADK_AUTH_TOKEN` is not configured).
    */
   adkVersion?: string;
+  /**
+   * When true, appends `--allow_unauthenticated_api` to the container startup
+   * command.
+   */
+  allowUnauthenticated?: boolean;
+  /**
+   * Programmatic option: when true (and `withUi` is false), appends
+   * `--enable_dev_routes` to the container startup command. Intentionally not
+   * exposed as a deploy CLI flag so production deployments do not expose
+   * development routes by accident.
+   */
+  enableDevRoutes?: boolean;
+}
+
+// Matches bearerTokenAuthenticator's RFC 6750 printable non-whitespace ASCII rule.
+const PRINTABLE_ASCII_TOKEN_RE = /^[\x21-\x7e]+$/;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates that a deployment auth token satisfies `bearerTokenAuthenticator`
+ * (non-empty and printable non-whitespace ASCII when trimmed, with no ASCII
+ * control characters anywhere in the raw token) without echoing the raw token.
+ */
+export function assertValidDeployAuthToken(
+  token: string,
+  flagName: string,
+): void {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) {
+    throw new Error(
+      `Invalid ${flagName}: token must not be empty or whitespace-only.`,
+    );
+  }
+  if (hasAsciiControlChar(token)) {
+    throw new Error(
+      `Invalid ${flagName}: token must not contain newlines or control characters.`,
+    );
+  }
+  if (!PRINTABLE_ASCII_TOKEN_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid ${flagName}: token must contain only printable non-whitespace ASCII characters.`,
+    );
+  }
+}
+
+/** Warning emitted when deploying a container with the ADK Web UI enabled. */
+export const WITH_UI_WARNING_MESSAGE =
+  'ADK Web is for development purposes. It has access to all data and should not be used in production.';
+
+/** Logs a development-only warning when deploying with the ADK Web UI enabled. */
+export function warnIfWithUi(
+  withUi: boolean,
+  warn: (message: string) => void = (msg) => console.warn(msg),
+): void {
+  if (withUi) {
+    warn(WITH_UI_WARNING_MESSAGE);
+  }
 }
 
 export interface BaseDeployOptions extends CreateDockerFileContentOptions {
@@ -91,10 +160,18 @@ export interface BaseDeployOptions extends CreateDockerFileContentOptions {
 // anything outside this set.
 const SAFE_DOCKERFILE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 
-function assertSafeDockerfileToken(value: string, label: string): void {
-  if (!SAFE_DOCKERFILE_TOKEN_RE.test(value)) {
+/**
+ * Validates that `value` is a safe plain-identifier token for embedding in
+ * generated deployment files.
+ */
+export function assertSafeDockerfileToken(value: string, label: string): void {
+  if (
+    value === '.' ||
+    value === '..' ||
+    !SAFE_DOCKERFILE_TOKEN_RE.test(value)
+  ) {
     throw new Error(
-      `Invalid ${label} ${JSON.stringify(value)}: must match ${SAFE_DOCKERFILE_TOKEN_RE} to be safely embedded in the generated Dockerfile.`,
+      `Invalid ${label} ${JSON.stringify(value)}: must match ${SAFE_DOCKERFILE_TOKEN_RE} and must not be '.' or '..' to be safely embedded in the generated Dockerfile.`,
     );
   }
 }
@@ -125,6 +202,17 @@ function assertNoDockerfileNewline(value: string, label: string): void {
 // metacharacters (including the `<`/`>` of comparator ranges) are rejected.
 const SAFE_NPM_VERSION_RE = /^[A-Za-z0-9_.+~^-]{1,128}$/;
 
+/**
+ * Validates that `value` is a safe npm version, range, or dist-tag.
+ */
+export function assertSafeNpmVersion(value: string): void {
+  if (!SAFE_NPM_VERSION_RE.test(value)) {
+    throw new Error(
+      `Invalid adkVersion ${JSON.stringify(value)}: must match ${SAFE_NPM_VERSION_RE} to be safely embedded in the generated Dockerfile.`,
+    );
+  }
+}
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -142,11 +230,7 @@ export function createDockerFileContent(
     assertSafeDockerfileToken(options.appName, 'appName');
   }
   const adkVersion = options.adkVersion || version;
-  if (!SAFE_NPM_VERSION_RE.test(adkVersion)) {
-    throw new Error(
-      `Invalid adkVersion ${JSON.stringify(adkVersion)}: must match ${SAFE_NPM_VERSION_RE} to be safely embedded in the generated Dockerfile.`,
-    );
-  }
+  assertSafeNpmVersion(adkVersion);
 
   const adkCommand = options.withUi ? 'web' : 'api_server';
   const adkServerOptions = [`--port=${options.port}`, '--host=0.0.0.0'];
@@ -203,6 +287,25 @@ export function createDockerFileContent(
     adkServerOptions.push('--a2a');
   }
 
+  if (options.allowUnauthenticated === true) {
+    adkServerOptions.push('--allow_unauthenticated_api');
+  }
+
+  if (options.enableDevRoutes === true && !options.withUi) {
+    adkServerOptions.push('--enable_dev_routes');
+  }
+
+  const envLines = [
+    'ENV PATH="/home/myuser/.local/bin:$PATH"',
+    'ENV GOOGLE_GENAI_USE_ENTERPRISE=1',
+  ];
+  if (options.project) {
+    envLines.push(`ENV GOOGLE_CLOUD_PROJECT=${options.project}`);
+  }
+  if (options.region) {
+    envLines.push(`ENV GOOGLE_CLOUD_LOCATION=${options.region}`);
+  }
+
   return `
 FROM ${NODE_BASE_IMAGE}
 WORKDIR /app
@@ -215,10 +318,7 @@ RUN adduser --disabled-password --gecos "" myuser && chown myuser:myuser /app
 USER myuser
 
 # Set up environment variables - Start
-ENV PATH="/home/myuser/.local/bin:$PATH"
-ENV GOOGLE_GENAI_USE_ENTERPRISE=1
-ENV GOOGLE_CLOUD_PROJECT=${options.project}
-ENV GOOGLE_CLOUD_LOCATION=${options.region}
+${envLines.join('\n')}
 # Set up environment variables - End
 
 # Copy application files

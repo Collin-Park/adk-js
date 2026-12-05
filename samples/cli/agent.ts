@@ -27,6 +27,7 @@
  */
 
 import {
+  Aclosing,
   BaseAgent,
   closeRunners,
   convertSessionToEvalInvocations,
@@ -36,14 +37,18 @@ import {
   EvalResult,
   EvalStatus,
   Event,
+  getRegisteredEvalMetrics,
   InMemoryRunner,
   InvocationContext,
+  type ListMetricsInfoResponse,
   LlmAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
   parseAndGetEvalsToRun,
   runEvals,
+  START,
   stringifyContent,
+  Workflow,
 } from '@google/adk';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -148,6 +153,27 @@ async function main() {
     `Initialized state from instruction placeholders: ${JSON.stringify(initialState)}\n`,
   );
 
+  const triageWorkflow = new Workflow({
+    name: 'triageWorkflow',
+    edges: [
+      [
+        START,
+        new LlmAgent({
+          name: 'triageStep',
+          model: 'gemini-flash-latest',
+          instruction:
+            'Classify ticket {ticketId} with priority {priorityLevel}.',
+        }),
+      ],
+    ],
+  });
+  const workflowState = createEmptyState(triageWorkflow, {
+    priorityLevel: 'high',
+  });
+  process.stdout.write(
+    `Initialized workflow state placeholders: ${JSON.stringify(workflowState)}\n`,
+  );
+
   const runner = new InMemoryRunner({agent: rootAgent, appName});
   const session = await runner.sessionService.createSession({
     appName,
@@ -157,11 +183,13 @@ async function main() {
 
   const queries = ['Check my order status', 'Thank you'];
   for (const text of queries) {
-    for await (const event of runner.runAsync({
-      userId,
-      sessionId: session.id,
-      newMessage: {role: 'user', parts: [{text}]},
-    })) {
+    for await (const event of new Aclosing(
+      runner.runAsync({
+        userId,
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text}]},
+      }),
+    )) {
       const rendered = stringifyContent(event);
       if (rendered) {
         process.stdout.write(`[${event.author}]: ${rendered}\n`);
@@ -190,16 +218,26 @@ async function main() {
 
   const parsedSpecs = parseAndGetEvalsToRun([
     'support.evalset.json:order_flow',
+    'support:order_flow',
   ]);
   process.stdout.write(`Parsed eval spec: ${JSON.stringify(parsedSpecs)}\n`);
 
+  const metricsResponse: ListMetricsInfoResponse = {
+    metricsInfo: getRegisteredEvalMetrics(),
+  };
+  process.stdout.write(
+    `Registered eval metrics: ${metricsResponse.metricsInfo.map((m) => m.metricName).join(', ')}\n`,
+  );
+
   const evalResults: EvalResult[] = [];
-  for await (const result of runEvals({
-    evalCasesByEvalSetId: {
-      'support.evalset.json': [orderFlowCase],
-    },
-    rootAgent,
-  })) {
+  for await (const result of new Aclosing(
+    runEvals({
+      evalCasesByEvalSetId: {
+        'support.evalset.json': [orderFlowCase],
+      },
+      rootAgent,
+    }),
+  )) {
     evalResults.push(result);
     process.stdout.write(
       `Eval ${result.eval_id}: ${EvalStatus[result.final_eval_status]}\n`,

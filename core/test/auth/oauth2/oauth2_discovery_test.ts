@@ -4,13 +4,33 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+
 import {OAuth2DiscoveryManager} from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  normaliseHostname,
+  validateDiscoveryUrl,
+} from '../../../src/auth/oauth2/oauth2_discovery.js';
+import {logger} from '../../../src/utils/logger.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 describe('OAuth2DiscoveryManager', () => {
   let manager: OAuth2DiscoveryManager;
 
   beforeEach(() => {
+    vi.clearAllMocks();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
     manager = new OAuth2DiscoveryManager();
     vi.stubGlobal('fetch', vi.fn());
   });
@@ -222,6 +242,69 @@ describe('OAuth2DiscoveryManager', () => {
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(result).toBeDefined();
     });
+
+    it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+      'returns undefined when issuerUrl resolves to non-global IP %j',
+      async (ip) => {
+        lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+
+        const result = await manager.discoverAuthServerMetadata(
+          'https://auth.example.com',
+        );
+
+        expect(result).toBeUndefined();
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('returns undefined without leaking secrets when issuerUrl has embedded credentials', async () => {
+      const secretPass = ['issuer', 'secret', 'pass'].join('-');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const result = await manager.discoverAuthServerMetadata(
+          `https://alice:${secretPass}@auth.example.com`,
+        );
+
+        expect(result).toBeUndefined();
+        expect(fetch).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalled();
+        expect(warnSpy.mock.calls.flat().join(' ')).not.toContain(secretPass);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('returns undefined when DNS resolution fails for issuerUrl', async () => {
+      lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'));
+
+      const result = await manager.discoverAuthServerMetadata(
+        'https://auth.example.com',
+      );
+
+      expect(result).toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('allows hostname-based HTTPS discovery in browser environments without Node DNS', async () => {
+      vi.stubGlobal('window', {});
+      lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+      const mockMetadata = {
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: 'https://auth.example.com/authorize',
+        token_endpoint: 'https://auth.example.com/token',
+      };
+      vi.mocked(fetch).mockResolvedValue({
+        ok: true,
+        json: async () => mockMetadata,
+      } as Response);
+
+      const result = await manager.discoverAuthServerMetadata(
+        'https://auth.example.com',
+      );
+
+      expect(result).toEqual(mockMetadata);
+      expect(lookupMock).not.toHaveBeenCalled();
+    });
   });
 
   describe('discoverResourceMetadata', () => {
@@ -373,6 +456,68 @@ describe('OAuth2DiscoveryManager', () => {
 
       expect(result).toBeUndefined();
     });
+
+    it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+      'returns undefined when resourceUrl resolves to non-global IP %j',
+      async (ip) => {
+        lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+
+        const result = await manager.discoverResourceMetadata(
+          'https://api.example.com',
+        );
+
+        expect(result).toBeUndefined();
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('returns undefined without leaking secrets when resourceUrl has embedded credentials', async () => {
+      const secretPass = ['resource', 'secret', 'pass'].join('-');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const result = await manager.discoverResourceMetadata(
+          `https://alice:${secretPass}@api.example.com`,
+        );
+
+        expect(result).toBeUndefined();
+        expect(fetch).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalled();
+        expect(warnSpy.mock.calls.flat().join(' ')).not.toContain(secretPass);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('returns undefined when DNS resolution fails for resourceUrl', async () => {
+      lookupMock.mockRejectedValueOnce(new Error('EAI_AGAIN'));
+
+      const result = await manager.discoverResourceMetadata(
+        'https://api.example.com',
+      );
+
+      expect(result).toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('allows hostname-based HTTPS resource discovery in browser environments without Node DNS', async () => {
+      vi.stubGlobal('window', {});
+      lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+      const mockMetadata = {
+        resource: 'https://api.example.com',
+        authorization_servers: ['https://auth.example.com'],
+      };
+      vi.mocked(fetch).mockResolvedValue({
+        ok: true,
+        json: async () => mockMetadata,
+      } as Response);
+
+      const result = await manager.discoverResourceMetadata(
+        'https://api.example.com',
+      );
+
+      expect(result).toEqual(mockMetadata);
+      expect(lookupMock).not.toHaveBeenCalled();
+    });
   });
 
   describe('validateDiscoveryUrl — SSRF blocklist', () => {
@@ -470,6 +615,148 @@ describe('OAuth2DiscoveryManager', () => {
     });
     it('blocks non-https scheme', async () => {
       expect(await isBlocked('http://example.com/')).toBe(true);
+    });
+    it('blocks trailing-dot localhost and subdomain localhost hosts', async () => {
+      expect(await isBlocked('https://localhost./')).toBe(true);
+      expect(await isBlocked('https://sub.localhost/')).toBe(true);
+      expect(await isBlocked('https://sub.localhost./')).toBe(true);
+    });
+    it('blocks trailing-dot cloud-metadata hosts', async () => {
+      expect(await isBlocked('https://metadata.google.internal./')).toBe(true);
+      expect(await isBlocked('https://metadata.goog./')).toBe(true);
+      expect(await isBlocked('https://sub.metadata.goog./')).toBe(true);
+      expect(await isBlocked('https://metadata./')).toBe(true);
+    });
+    it('blocks IPv6 embedded-IPv4 metadata addresses', async () => {
+      expect(await isBlocked('https://[64:ff9b::a9fe:a9fe]/')).toBe(true);
+      expect(await isBlocked('https://[2002:a9fe:a9fe::]/')).toBe(true);
+    });
+    it('blocks dot-only empty hostnames', async () => {
+      expect(await isBlocked('https://./')).toBe(true);
+    });
+    it('blocks oversized and long dotted hostnames in linear time', async () => {
+      expect(await isBlocked(`https://${'a'.repeat(256)}/`)).toBe(true);
+      expect(await isBlocked(`https://${'.'.repeat(60000)}a/`)).toBe(true);
+      expect(await isBlocked(`https://a${'.'.repeat(60000)}/`)).toBe(true);
+    });
+    it('does not leak credentials or secrets when logging malformed discovery URLs', () => {
+      const secretPass = ['secret', 'pass', 'value'].join('-');
+      const secretPrefix = ['secret', 'prefix', 'value'].join('-');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        expect(
+          validateDiscoveryUrl(`https://user:${secretPass}@bad host/`),
+        ).toBe(false);
+        expect(
+          validateDiscoveryUrl(
+            `token=${secretPrefix}&next=https://example.com`,
+          ),
+        ).toBe(false);
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          1,
+          'Failed to parse discovery URL.',
+        );
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          2,
+          'Failed to parse discovery URL.',
+        );
+        const logged = warnSpy.mock.calls.flat().join(' ');
+        expect(logged).not.toContain(secretPass);
+        expect(logged).not.toContain(secretPrefix);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+    it('rejects discovery URLs with embedded credentials without logging secrets', () => {
+      const secretUser = ['secret', 'user', 'name'].join('-');
+      const secretPass = ['secret', 'pass', 'token'].join('-');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        expect(
+          validateDiscoveryUrl(
+            `https://${secretUser}:${secretPass}@accounts.google.com/`,
+          ),
+        ).toBe(false);
+        expect(
+          validateDiscoveryUrl(`https://${secretUser}@accounts.google.com/`),
+        ).toBe(false);
+        expect(
+          validateDiscoveryUrl(`https://:${secretPass}@accounts.google.com/`),
+        ).toBe(false);
+        expect(warnSpy).toHaveBeenCalledTimes(3);
+        const logged = warnSpy.mock.calls.flat().join(' ');
+        expect(logged).toContain('embedded credentials');
+        expect(logged).not.toContain(secretUser);
+        expect(logged).not.toContain(secretPass);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+    it('rejects discovery URLs with authority backslashes or control chars without logging secrets', () => {
+      const secretUser = ['backslash', 'user', 'name'].join('-');
+      const secretPass = ['backslash', 'pass', 'token'].join('-');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        expect(
+          validateDiscoveryUrl(
+            `https://example.com\\${secretUser}:${secretPass}@evil.test/`,
+          ),
+        ).toBe(false);
+        expect(
+          validateDiscoveryUrl(
+            `  https://${secretUser}:${secretPass}@example.com\\@evil.test/  `,
+          ),
+        ).toBe(false);
+        expect(
+          validateDiscoveryUrl(
+            `https:\\\\${secretUser}:${secretPass}@127.0.0.1/`,
+          ),
+        ).toBe(false);
+        expect(validateDiscoveryUrl('https://accounts.google.com/\n')).toBe(
+          false,
+        );
+        expect(
+          validateDiscoveryUrl(
+            `https://accounts.google.com/?token=${secretPass}\n`,
+          ),
+        ).toBe(false);
+        expect(warnSpy).toHaveBeenCalledTimes(5);
+        const logged = warnSpy.mock.calls.flat().join(' ');
+        expect(logged).not.toContain(secretUser);
+        expect(logged).not.toContain(secretPass);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+    it('allows backslashes outside the authority in discovery URLs', () => {
+      expect(
+        validateDiscoveryUrl('https://accounts.google.com/path?q=a\\b'),
+      ).toBe(true);
+    });
+  });
+
+  describe('normaliseHostname', () => {
+    it('strips trailing dots from hostnames', () => {
+      expect(normaliseHostname('localhost.')).toBe('localhost');
+      expect(normaliseHostname('metadata.google.internal..')).toBe(
+        'metadata.google.internal',
+      );
+      expect(normaliseHostname(`${'.'.repeat(60000)}a`)).toBe(
+        `${'.'.repeat(60000)}a`,
+      );
+      expect(normaliseHostname(`a${'.'.repeat(60000)}`)).toBe('a');
+    });
+
+    it('preserves brackets for non-mapped IPv6 addresses', () => {
+      expect(normaliseHostname('[::1]')).toBe('[::1]');
+      expect(normaliseHostname('[::1].')).toBe('[::1]');
+    });
+
+    it('normalises IPv4-mapped IPv6 addresses with or without trailing dots', () => {
+      expect(normaliseHostname('[::ffff:7f00:1]')).toBe('127.0.0.1');
+      expect(normaliseHostname('[::ffff:7f00:1].')).toBe('127.0.0.1');
+      expect(normaliseHostname('[::ffff:127.0.0.1]')).toBe('127.0.0.1');
     });
   });
 
